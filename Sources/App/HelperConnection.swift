@@ -35,6 +35,11 @@ final class HelperConnection {
         return await call({ proxy, reply in proxy.applyConfig(data) { reply($0) } }) ?? false
     }
 
+    /// Asks the helper to restart itself. False if it could not be reached.
+    func restart() async -> Bool {
+        await call({ proxy, reply in proxy.restart { reply($0) } }) ?? false
+    }
+
     // MARK: Plumbing
 
     private func makeConnection() -> NSXPCConnection {

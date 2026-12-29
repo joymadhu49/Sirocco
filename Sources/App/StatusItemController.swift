@@ -17,8 +17,9 @@ final class StatusItemController: NSObject {
     private static let iconSide: CGFloat = 18
 
     private var statusItem: NSStatusItem?
-    private let fanView = FanLayerView()
+    private let fanView = FanLayerView(side: 18)
     private var degreesPerSecond: Double = 0
+    private var shownText: String?
     private var screensAsleep = false
     private var cancellables: Set<AnyCancellable> = []
     private var appearanceObservation: NSKeyValueObservation?
@@ -58,12 +59,6 @@ final class StatusItemController: NSObject {
         render()
     }
 
-    /// Screen frame of the button, used to hang the panel under it.
-    var buttonFrame: NSRect? {
-        guard let button = statusItem?.button, let window = button.window else { return nil }
-        return window.convertToScreen(button.convert(button.bounds, to: nil))
-    }
-
     private static let placeholder: NSImage = {
         let image = NSImage(size: NSSize(width: iconSide, height: iconSide))
         image.isTemplate = true
@@ -87,41 +82,73 @@ final class StatusItemController: NSObject {
                          model.averageRPM > 0 ? Preferences.shortRPM(model.averageRPM) : nil].compactMap { $0 }
             text = parts.isEmpty ? "" : " " + parts.joined(separator: " ")
         }
-        button.attributedTitle = NSAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-            .baselineOffset: 0.5
-        ])
+        // Setting a title lays out and redraws the status bar, even when it is the same title.
+        if text != shownText {
+            shownText = text
+            button.attributedTitle = NSAttributedString(string: text, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                .baselineOffset: 0.5
+            ])
+            button.layoutSubtreeIfNeeded()
+        }
 
         var tip = "Sirocco"
         if model.averageRPM > 0 { tip += ", fans \(Preferences.rpm(model.averageRPM))" }
         if let t = model.chipTemp { tip += ", chip \(prefs.temperature(t))" }
-        if let state = model.state { tip += ", \(state.label.lowercased())" }
-        button.toolTip = tip
+        tip += ". \(model.headline.title)"
+        if button.toolTip != tip { button.toolTip = tip }
 
-        button.layoutSubtreeIfNeeded()
         if let cell = button.cell as? NSButtonCell {
-            fanView.frame = cell.imageRect(forBounds: button.bounds)
+            let frame = cell.imageRect(forBounds: button.bounds)
+            if fanView.frame != frame { fanView.frame = frame }
         }
         fanView.setFilled(model.isBoosting)
 
         let rpm = model.averageRPM
-        degreesPerSecond = prefs.spinIcon && rpm > 0 && !screensAsleep ? Self.spinSpeed(rpm: rpm) : 0
+        degreesPerSecond = prefs.spinIcon && rpm > 0 && !screensAsleep ? FanLayerView.speed(rpm: rpm) : 0
         fanView.spin(degreesPerSecond: degreesPerSecond)
-    }
-
-    /// Visual spin speed for a fan speed. A real fan at 3,500 rpm is a blur; this keeps the
-    /// relation (faster fans, faster icon) while staying readable: about 150°/s at the usual
-    /// idle of 2,300 rpm up to 360°/s near the maximum.
-    private static func spinSpeed(rpm: Double) -> Double {
-        min(max(60 + rpm * 0.04, 90), 360)
     }
 
     // MARK: Events
 
     @objc private func clicked() {
-        PanelController.shared.statusItemFrame = buttonFrame
-        PanelController.shared.toggle()
+        if NSApp.currentEvent?.type == .rightMouseUp { return showMenu() }
+        guard let button = statusItem?.button else { return }
+        PopoverController.shared.toggle(from: button)
     }
+
+    /// Right click: switch levels without opening the popover.
+    private func showMenu() {
+        PopoverController.shared.hide()
+        let model = AppModel.shared
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for level in CoolingLevel.allCases {
+            let item = NSMenuItem(title: level.title, action: #selector(pickLevel), keyEquivalent: "")
+            item.target = self
+            item.representedObject = level.rawValue
+            item.image = NSImage(systemSymbolName: level.symbol, accessibilityDescription: nil)
+            item.state = model.level == level ? .on : .off
+            item.isEnabled = model.controlsEnabled
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let settings = NSMenuItem(title: "Open Sirocco", action: #selector(openSettings), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+        menu.addItem(NSMenuItem(title: "Quit Sirocco", action: #selector(NSApplication.terminate), keyEquivalent: ""))
+        // Lent to the status item for this one click, so that left clicks still reach clicked().
+        statusItem?.menu = menu
+        statusItem?.button?.performClick(nil)
+        statusItem?.menu = nil
+    }
+
+    @objc private func pickLevel(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let level = CoolingLevel(rawValue: raw) else { return }
+        AppModel.shared.select(level)
+    }
+
+    @objc private func openSettings() { MainWindowController.shared.show() }
 
     @objc private func screensDidSleep() {
         screensAsleep = true
@@ -143,8 +170,11 @@ final class FanLayerView: NSView {
     private var filled = false
     private var currentSpeed: Double = 0
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+    private let side: CGFloat
+
+    init(side: CGFloat) {
+        self.side = side
+        super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
         layer = CALayer()
         wantsLayer = true
         layer?.addSublayer(fanLayer)
@@ -171,6 +201,10 @@ final class FanLayerView: NSView {
         super.viewDidChangeBackingProperties()
         updateContents()
     }
+
+    /// Degrees per second for a fan speed. A real fan at 3,500 rpm is a blur; this keeps the
+    /// relation (faster fans, faster icon) while staying readable.
+    static func speed(rpm: Double) -> Double { min(max(60 + rpm * 0.04, 90), 360) }
 
     func setTint(_ color: NSColor) {
         guard color != tint else { return }
@@ -211,13 +245,12 @@ final class FanLayerView: NSView {
     }
 
     private func updateContents() {
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        let config = NSImage.SymbolConfiguration(pointSize: side * 14 / 18, weight: .medium)
             .applying(.init(paletteColors: [tint]))
         guard let symbol = NSImage(systemSymbolName: filled ? "fan.fill" : "fan", accessibilityDescription: "Sirocco")?
             .withSymbolConfiguration(config) else { return }
-        let side: CGFloat = 18
         let scale = window?.backingScaleFactor ?? 2
-        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { [side] _ in
             symbol.draw(in: NSRect(x: (side - symbol.size.width) / 2, y: (side - symbol.size.height) / 2,
                                    width: symbol.size.width, height: symbol.size.height))
             return true

@@ -1,24 +1,24 @@
 import AppKit
 import SwiftUI
 
-/// Owns the settings window, which is what opening Sirocco from Finder, Spotlight or Launchpad
-/// shows. The menu bar panel stays the quick view; this is the full one.
+/// Owns the main window, which is what opening Sirocco from Finder, Spotlight or Launchpad
+/// shows. The menu bar popover stays the quick view; this is the full one.
 ///
 /// While the window is open the app is a regular one (Dock icon, Cmd-Tab, a menu bar), so the
 /// window cannot get lost behind others. Closing it turns Sirocco back into a menu bar extra.
 @MainActor
-final class SettingsWindowController: NSObject, NSWindowDelegate {
-    static let shared = SettingsWindowController()
+final class MainWindowController: NSObject, NSWindowDelegate {
+    static let shared = MainWindowController()
 
     private var window: NSWindow?
 
     private override init() { super.init() }
 
     func show() {
-        PanelController.shared.hide()
+        PopoverController.shared.hide()
         let window = window ?? makeWindow()
         self.window = window
-        Task { await AppModel.shared.refresh() }
+        AppModel.shared.setViewing("window", true)
 
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
@@ -28,24 +28,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeWindow() -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered,
                               defer: false)
-        window.title = "Sirocco Settings"
+        window.title = "Sirocco"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: SettingsRoot())
-        window.setContentSize(NSSize(width: 720, height: 520))
-        window.contentMinSize = NSSize(width: 640, height: 420)
+        window.contentViewController = NSHostingController(rootView: MainRoot())
+        window.setContentSize(NSSize(width: 900, height: 700))
+        window.contentMinSize = NSSize(width: 760, height: 520)
         window.center()
-        window.setFrameAutosaveName("SiroccoSettings")
+        window.setFrameAutosaveName("SiroccoMain")
         window.delegate = self
         return window
     }
 
     func windowWillClose(_ notification: Notification) {
+        AppModel.shared.setViewing("window", false)
+        // Closed for good, not hidden: a hidden SwiftUI view still redraws on every reading.
+        window = nil
         NSApp.setActivationPolicy(.accessory)
     }
 }

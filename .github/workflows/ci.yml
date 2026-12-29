@@ -35,6 +35,9 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Unit tests
+        run: bash Scripts/test.sh
+
       - name: Build + bundle (ad-hoc signed)
         run: bash Scripts/build.sh
 

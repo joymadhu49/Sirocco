@@ -2,17 +2,6 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
-/// Where the helper stands, which decides what the panel offers.
-enum HelperPhase: Equatable {
-    /// This Mac has no fans (MacBook Air), so there is nothing to control.
-    case unsupported
-    case notInstalled
-    case needsApproval
-    case starting
-    case notResponding
-    case ready
-}
-
 @MainActor
 final class AppModel: ObservableObject {
     static let shared = AppModel()
@@ -25,14 +14,36 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var phase: HelperPhase = .starting
-    @Published private(set) var status: FanStatus?
-    @Published private(set) var fans: [SMC.Fan] = []
-    @Published private(set) var chipTemp: Double?
-    @Published private(set) var onAC = false
-    @Published private(set) var battery: (percent: Int, charging: Bool)?
+    /// Readings from the last ten minutes, oldest first.
+    private(set) var history: [Sample] = []
+    // The readings. Not @Published: a refresh changes all of them, and views should redraw once
+    // for that, not ten times. refresh() announces them together.
+    private(set) var status: FanStatus?
+    private(set) var fans: [SMC.Fan] = []
+    private(set) var chipTemp: Double?
+    private(set) var onAC = false
+    private(set) var battery: (percent: Int, charging: Bool)?
+    /// How busy each core is, 0 to 1.
+    private(set) var cores: [Double] = []
+    /// What the whole Mac is drawing, in watts.
+    private(set) var watts: Double?
+    /// Filled in only while the page that shows them is open.
+    private(set) var busyApps: [BusyApp] = []
+    private(set) var temperatures: [String: Double] = [:]
+    /// The page the main window shows.
+    @Published var page: Page = .cooling { didSet { if page != oldValue { refreshNow() } } }
     @Published private(set) var busy = false
     @Published private(set) var lastError: String?
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    struct Sample: Equatable {
+        var time: Date
+        var chipTemp: Double
+        var rpm: Double
+        var load: Double?
+        var watts: Double?
+    }
+    static let historyLength: TimeInterval = 600
 
     private(set) var hardwareMin: Double = 2300
     private(set) var hardwareMax: Double = 7800
@@ -40,15 +51,14 @@ final class AppModel: ObservableObject {
 
     private let helper = HelperConnection()
     private let smc = SMC()
-    private var timer: Timer?
+    private var loop: Task<Void, Never>?
+    private var watch = HelperWatch()
+    private var processor = ProcessorLoad()
+    /// Windows showing live readings. The app refreshes less often while there are none.
+    private var viewers: Set<String> = []
     private var pushWork: DispatchWorkItem?
     private var adoptingRemote = false
     private var hasLocalEdits = false
-    private var syncedWithHelper = false
-    private var lastContact = Date.distantPast
-    private var enabledSince: Date?
-    private var autoRestarts = 0
-    private var lastAutoRestart = Date.distantPast
 
     /// Set when the user removes the helper themselves, so Sirocco does not put it straight back.
     private var helperRemovedByUser: Bool {
@@ -56,7 +66,26 @@ final class AppModel: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "helperRemovedByUser") }
     }
 
+    /// The curves the user has shaped, by level. A level that is not here has its default one.
+    private var curves: [String: Curve] = [:] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(curves), forKey: "curves") }
+    }
+
+    private struct Curve: Codable, Equatable {
+        var minRPM, maxRPM, startTemp, fullTemp: Double
+
+        init(_ c: FanConfig) { (minRPM, maxRPM, startTemp, fullTemp) = (c.minRPM, c.maxRPM, c.startTemp, c.fullTemp) }
+
+        func apply(to config: FanConfig) -> FanConfig {
+            var c = config
+            (c.minRPM, c.maxRPM, c.startTemp, c.fullTemp) = (minRPM, maxRPM, startTemp, fullTemp)
+            return c
+        }
+    }
+
     private init() {
+        if let data = UserDefaults.standard.data(forKey: "curves"),
+           let saved = try? JSONDecoder().decode([String: Curve].self, from: data) { curves = saved }
         if let smc {
             fanCount = smc.fanCount
             let fans = smc.fans()
@@ -67,20 +96,43 @@ final class AppModel: ObservableObject {
         }
         if let data = UserDefaults.standard.data(forKey: "lastConfig"),
            let saved = try? JSONDecoder().decode(FanConfig.self, from: data) {
-            adoptingRemote = true
-            config = saved
-            adoptingRemote = false
+            adopt(saved)
         }
     }
 
     func start() {
-        guard timer == nil else { return }
-        registerHelperIfNeeded()
-        Task { await refresh() }
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+        guard loop == nil else { return }
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refresh()
+                try? await Task.sleep(nanoseconds: UInt64(self.refreshInterval * 1_000_000_000))
+            }
         }
-        timer?.tolerance = 0.3
+    }
+
+    private var refreshInterval: Double {
+        if phase == .unsupported { return 10 }
+        if status?.state == .takingOver { return 1 }
+        return viewers.isEmpty && phase == .ready ? 5 : 2
+    }
+
+    /// Starts a fresh round now instead of waiting for the next one.
+    func refreshNow() {
+        guard loop != nil else { return }
+        loop?.cancel()
+        loop = nil
+        start()
+    }
+
+    /// Called by a window as it appears and disappears.
+    func setViewing(_ viewer: String, _ visible: Bool) {
+        if visible {
+            viewers.insert(viewer)
+            refreshNow()
+        } else {
+            viewers.remove(viewer)
+        }
     }
 
     // MARK: Derived
@@ -94,10 +146,21 @@ final class AppModel: ObservableObject {
         return fans.map(\.actual).reduce(0, +) / Double(fans.count)
     }
 
-    /// What the curve asks for at the current temperature, shown under the sliders.
-    var curvePreview: Double? {
-        guard let t = chipTemp else { return nil }
-        return config.sanitized(hardwareMin: hardwareMin, hardwareMax: hardwareMax).curveRPM(at: t)
+    var level: CoolingLevel {
+        switch config.mode {
+        case .off: .off
+        case .max: .max
+        case .smart: CoolingLevel(profile)
+        }
+    }
+
+    private var profile: FanPreset { config.profile ?? .balanced }
+
+    /// Whether the current level's curve is one the user shaped.
+    var curveIsCustom: Bool { config.mode == .smart && Curve(config) != Curve(defaultCurve(profile)) }
+
+    private func defaultCurve(_ preset: FanPreset) -> FanConfig {
+        preset.apply(to: config, hardwareMin: hardwareMin, hardwareMax: hardwareMax)
     }
 
     var appVersion: String {
@@ -107,77 +170,76 @@ final class AppModel: ObservableObject {
     // MARK: Refresh
 
     func refresh() async {
-        if fanCount == 0 {
+        defer { objectWillChange.send() }
+        battery = Sensors.battery()
+        let load = processor.sample()
+        if !load.isEmpty { cores = load }
+        watts = smc?.float("PSTR").flatMap { $0 > 0 && $0 < 1000 ? $0 : nil }
+        await readPage()
+        guard fanCount > 0 else {
             phase = .unsupported
             readLocally()
+            record()
             return
         }
+        guard !busy else { return }
 
-        let registration = helper.registration
-        var fresh: FanStatus?
-        if registration == .enabled {
-            if enabledSince == nil { enabledSince = Date() }
-            fresh = await helper.fetchStatus()
-        } else {
-            enabledSince = nil
-        }
-
+        // Ask the helper first. Checking its registration wakes two system daemons, so that is
+        // left for when it does not answer.
+        let fresh = await helper.fetchStatus()
+        guard !busy else { return }
         if let fresh {
-            lastContact = Date()
             status = fresh
             fans = fresh.fans
-            chipTemp = fresh.chipTemp
+            chipTemp = fresh.chipTemp > 0 ? fresh.chipTemp : nil
             onAC = fresh.onAC
             syncConfig(from: fresh.config)
         } else {
             status = nil
             readLocally()
         }
-        battery = Sensors.battery()
+        record()
 
-        switch registration {
-        case .notRegistered, .notFound:
-            phase = .notInstalled
-        case .requiresApproval:
-            phase = .needsApproval
-        case .enabled:
-            if Date().timeIntervalSince(lastContact) < 6 {
-                phase = .ready
-            } else if let since = enabledSince, Date().timeIntervalSince(since) < 10 {
-                phase = .starting
-            } else {
-                phase = .notResponding
-            }
-        @unknown default:
-            phase = .notInstalled
+        let (next, action) = watch.update(answered: fresh != nil, registration: fresh != nil ? .enabled : registration,
+                                          removedByUser: helperRemovedByUser, now: ProcessInfo.processInfo.systemUptime)
+        if phase != next { phase = next }
+        switch action {
+        case .none: break
+        case .register: try? helper.register()
+        case .reconnect: helper.reset()
+        case .reregister:
+            // Registering straight after unregistering is refused by macOS, so it is left to the
+            // next rounds, which find the helper missing and register it.
+            helper.reset()
+            try? await helper.unregister()
         }
-        if phase == .ready { autoRestarts = 0 }
-        recoverHelperIfNeeded()
     }
 
-    // MARK: Looking after the helper
-    //
-    // The helper is plumbing, and the user should not have to manage it. Sirocco registers it
-    // on launch and restarts it when it stops answering; the one thing only the user can do is
-    // allow it in System Settings, once.
+    var load: Double? { cores.isEmpty ? nil : cores.reduce(0, +) / Double(cores.count) }
 
-    /// Registers the helper without being asked. Quiet: it does not open System Settings, the
-    /// setup card offers that.
-    private func registerHelperIfNeeded() {
-        guard fanCount > 0, !helperRemovedByUser else { return }
-        let registration = helper.registration
-        guard registration == .notRegistered || registration == .notFound else { return }
-        try? helper.register()
+    /// The slower readings, for the page that is open.
+    private func readPage() async {
+        guard viewers.contains("window") else { return }
+        switch page {
+        case .processor: busyApps = await Task.detached { BusyApp.busiest(6) }.value
+        case .temperature: temperatures = await Task.detached { Sensors.allTemperatures() }.value
+        default: break
+        }
     }
 
-    /// A helper that is registered but silent gets restarted, a few times at most and a minute
-    /// apart, before the setup card asks the user to step in.
-    private func recoverHelperIfNeeded() {
-        guard phase == .notResponding, !busy, autoRestarts < 3,
-              Date().timeIntervalSince(lastAutoRestart) > 60 else { return }
-        autoRestarts += 1
-        lastAutoRestart = Date()
-        restartHelper()
+    private var registration: HelperWatch.Registration {
+        switch helper.registration {
+        case .enabled: .enabled
+        case .requiresApproval: .needsApproval
+        default: .missing
+        }
+    }
+
+    private func record() {
+        guard let chipTemp else { return }
+        let now = Date()
+        history.removeAll { now.timeIntervalSince($0.time) > Self.historyLength }
+        history.append(Sample(time: now, chipTemp: chipTemp, rpm: averageRPM, load: load, watts: watts))
     }
 
     /// No helper to ask: the SMC and sensors are readable without privileges.
@@ -185,51 +247,88 @@ final class AppModel: ObservableObject {
         fans = smc?.fans() ?? []
         chipTemp = Sensors.chipTemperature()
         onAC = Sensors.onACPower()
-        battery = Sensors.battery()
     }
 
-    /// The helper's saved config wins on first contact, unless the user changed something here
-    /// while it was unreachable, in which case that change is sent instead.
+    /// The helper's saved config wins, unless there is a change here it has not taken yet, in
+    /// which case that change is sent instead.
     private func syncConfig(from remote: FanConfig) {
-        if !syncedWithHelper {
-            syncedWithHelper = true
-            if hasLocalEdits { schedulePush(); return }
+        if hasLocalEdits {
+            if pushWork == nil { schedulePush() }
+            return
         }
-        guard !hasLocalEdits, remote != config else { return }
+        adopt(remote)
+        remember(config)
+    }
+
+    /// Takes settings from the helper, or from last time, without sending them back.
+    private func adopt(_ incoming: FanConfig) {
+        var c = incoming
+        // Saved before there were levels: that curve becomes the user's Balanced.
+        if c.profile == nil { c.profile = .balanced }
+        guard c != config else { return }
         adoptingRemote = true
-        config = remote
+        config = c
         adoptingRemote = false
-        remember(remote)
+        keepCurve()
+    }
+
+    private func keepCurve() {
+        let kept = curveIsCustom ? Curve(config) : nil
+        if config.mode == .smart, curves[profile.rawValue] != kept { curves[profile.rawValue] = kept }
     }
 
     // MARK: Settings
 
-    func setMin(_ value: Double) {
-        config.minRPM = value
-        if config.maxRPM < value { config.maxRPM = value }
+    static let temperatureRange: ClosedRange<Double> = 30...100
+    /// The curve needs some room to climb in.
+    static let minimumRamp: Double = 5
+
+    /// Moves the point where the curve leaves Minimum. The other point gives way if it has to.
+    func setStart(temp: Double, rpm: Double) {
+        var c = config
+        c.startTemp = min(max(temp.rounded(), Self.temperatureRange.lowerBound), 90)
+        c.minRPM = snapped(rpm)
+        c.fullTemp = max(c.fullTemp, c.startTemp + Self.minimumRamp)
+        c.maxRPM = max(c.maxRPM, c.minRPM)
+        config = c
+        keepCurve()
     }
 
-    func setMax(_ value: Double) {
-        config.maxRPM = value
-        if config.minRPM > value { config.minRPM = value }
+    /// Moves the point where the curve reaches Maximum.
+    func setFull(temp: Double, rpm: Double) {
+        var c = config
+        c.fullTemp = min(max(temp.rounded(), Self.temperatureRange.lowerBound + Self.minimumRamp), Self.temperatureRange.upperBound)
+        c.maxRPM = snapped(rpm)
+        c.startTemp = min(c.startTemp, c.fullTemp - Self.minimumRamp)
+        c.minRPM = min(c.minRPM, c.maxRPM)
+        config = c
+        keepCurve()
     }
 
-    func setStartTemp(_ value: Double) {
-        config.startTemp = value
-        if config.fullTemp < value + 5 { config.fullTemp = value + 5 }
+    func setHold(rpm: Double) { config.holdRPM = snapped(rpm) }
+
+    private func snapped(_ rpm: Double) -> Double {
+        min(max((rpm / 100).rounded() * 100, hardwareMin), hardwareMax)
     }
 
-    func setFullTemp(_ value: Double) {
-        config.fullTemp = value
-        if config.startTemp > value - 5 { config.startTemp = value - 5 }
+    func select(_ level: CoolingLevel) {
+        guard level != self.level else { return }
+        var c = config
+        switch level {
+        case .off: c.mode = .off
+        case .max: c.mode = .max
+        case .quiet, .balanced, .cool:
+            guard let preset = level.preset else { return }
+            c.mode = .smart
+            c = preset.apply(to: c, hardwareMin: hardwareMin, hardwareMax: hardwareMax)
+            if let shaped = curves[preset.rawValue] { c = shaped.apply(to: c) }
+        }
+        config = c
     }
 
-    func apply(_ preset: FanPreset) {
-        config = preset.apply(to: config, hardwareMin: hardwareMin, hardwareMax: hardwareMax)
-    }
-
-    func resetToDefaults() {
-        config = FanConfig().sanitized(hardwareMin: hardwareMin, hardwareMax: hardwareMax)
+    func resetCurve() {
+        config = defaultCurve(profile)
+        keepCurve()
     }
 
     private func schedulePush() {
@@ -242,12 +341,11 @@ final class AppModel: ObservableObject {
     }
 
     private func push() async {
+        pushWork = nil
         let sent = config
         remember(sent)
-        guard phase == .ready || phase == .starting else { return }
-        if await helper.apply(sent), sent == config {
-            hasLocalEdits = false
-        }
+        // Not reached: the edit stays marked, and is sent once the helper answers again.
+        if await helper.apply(sent), sent == config { hasLocalEdits = false }
     }
 
     private func remember(_ config: FanConfig) {
@@ -261,6 +359,7 @@ final class AppModel: ObservableObject {
     func enableHelper() {
         lastError = nil
         helperRemovedByUser = false
+        watch = HelperWatch()
         do {
             try helper.register()
         } catch {
@@ -276,17 +375,18 @@ final class AppModel: ObservableObject {
 
     func openApprovalSettings() { helper.openApprovalSettings() }
 
+    /// The helper restarts itself: it hands the fans back and exits, and launchd starts it again.
+    /// One that cannot be reached is registered afresh.
     func restartHelper() {
+        guard !busy else { return }
         busy = true
         lastError = nil
         Task {
-            try? await helper.unregister()
+            if await !helper.restart() { try? await helper.unregister() }
             helper.reset()
-            do { try helper.register() } catch {
-                if helper.registration != .requiresApproval { lastError = error.localizedDescription }
-            }
-            enabledSince = nil
-            syncedWithHelper = false
+            watch = HelperWatch()
+            phase = .starting
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
             busy = false
             await refresh()
         }
@@ -294,12 +394,13 @@ final class AppModel: ObservableObject {
 
     /// Unregistering stops the helper; it hands the fans back to macOS on the way out.
     func removeHelper() {
+        guard !busy else { return }
         busy = true
         helperRemovedByUser = true
         Task {
             try? await helper.unregister()
             helper.reset()
-            syncedWithHelper = false
+            watch = HelperWatch()
             busy = false
             await refresh()
         }
@@ -320,5 +421,37 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: "didSetLoginDefault")
         try? SMAppService.mainApp.register()
         launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    /// Fills in made-up readings, for `--snapshot` to draw states that are hard to reach.
+    func showExample(_ state: FanState?, phase: HelperPhase = .ready) {
+        // Never sent to the helper: this is a picture, not a setting.
+        adoptingRemote = true
+        defer { adoptingRemote = false }
+        self.phase = phase
+        config = defaultCurve(.balanced)
+        config.holdRPM = hardwareMax
+        config.mode = state == .max ? .max : (state == .off ? .off : .smart)
+        let boosting = state?.isBoosting ?? false
+        let temp: Double = state == .safety ? 96 : (boosting ? 66 : 47)
+        let rpm = state == .safety || state == .max ? hardwareMax : (boosting ? config.curveRPM(at: temp) : 2400)
+        chipTemp = temp
+        onAC = state != .waitingForCharger
+        fans = [0, 38].map { SMC.Fan(actual: rpm - $0, target: rpm, min: hardwareMin, max: hardwareMax, manual: boosting) }
+        status = state.map { FanStatus(helperVersion: appVersion, state: $0, config: config, targetRPM: boosting ? rpm : 0,
+                                       chipTemp: temp, onAC: onAC, idleSeconds: 0, fans: fans) }
+        history = (0...120).map { i in
+            let wave = sin(Double(i) / 9) * 4 + sin(Double(i) / 3.3) * 1.5
+            let t = temp - 12 + Double(i) / 10 + wave * (1 - Double(i) / 120)
+            return Sample(time: Date().addingTimeInterval(Double(i - 120) * 5), chipTemp: t,
+                          rpm: boosting ? config.curveRPM(at: t) : rpm, load: 0.16 + wave / 60 + Double(i) / 900,
+                          watts: 21 + wave * 1.4 + Double(i) / 18)
+        }
+        cores = [0.42, 0.31, 0.28, 0.22, 0.64, 0.51, 0.18, 0.12, 0.09, 0.05, 0.04, 0.02]
+        watts = 28.6
+        battery = (86, onAC)
+        temperatures = ["PMU tdie1": temp, "PMU tdie2": temp - 4, "gas gauge battery": 33.4, "NAND CH0 temp": 39]
+        busyApps = [("/System/Applications/Utilities/Terminal.app", 212.0), ("/System/Applications/Music.app", 38), ("/System/Applications/Mail.app", 12)]
+            .map { BusyApp(name: (($0.0 as NSString).lastPathComponent as NSString).deletingPathExtension, path: $0.0, load: $0.1) }
     }
 }
