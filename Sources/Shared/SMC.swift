@@ -129,26 +129,21 @@ final class SMC {
         }
     }
 
-    /// Puts every fan in manual mode at `rpm`. Root only.
+    /// Asks macOS to let go of the fans. Root only, and returns at once.
     ///
-    /// On Apple Silicon the fans belong to thermalmonitord. Writing Ftst=1 asks it to let go,
-    /// which takes a few seconds, so the mode write is retried until it reads back as manual.
-    @discardableResult
-    func setManual(rpm: Double) -> Bool {
+    /// On Apple silicon the fans belong to thermalmonitord. Writing Ftst=1 asks it to let go,
+    /// which takes a few seconds, and until then the mode write does not stick. The caller asks
+    /// again until every fan reads back as manual; waiting here would stall the control loop.
+    func requestControl() {
+        if uint8("Ftst") != 1 { setUInt8("Ftst", 1) }
+        for i in 0 ..< fanCount where uint8("F\(i)Md") != 1 { setUInt8("F\(i)Md", 1) }
+    }
+
+    /// Sets the speed of every fan, within its own limits. The fans must be in manual mode.
+    func setTarget(rpm: Double) -> Bool {
         let count = fanCount
         guard count > 0 else { return false }
-        if uint8("Ftst") != 1 { setUInt8("Ftst", 1) }
         for i in 0 ..< count {
-            let modeKey = "F\(i)Md"
-            var manual = uint8(modeKey) == 1
-            var tries = 0
-            while !manual && tries < 40 {
-                setUInt8(modeKey, 1)
-                manual = uint8(modeKey) == 1
-                if !manual { usleep(250_000) }
-                tries += 1
-            }
-            guard manual else { return false }
             let low = float("F\(i)Mn") ?? 0
             let high = float("F\(i)Mx") ?? rpm
             guard setFloat("F\(i)Tg", Swift.min(Swift.max(rpm, low), high)) else { return false }
@@ -157,7 +152,7 @@ final class SMC {
     }
 
     /// Hands every fan back to macOS. Root only.
-    func releaseToSystem() {
+    func releaseControl() {
         for i in 0 ..< fanCount { setUInt8("F\(i)Md", 0) }
         setUInt8("Ftst", 0)
     }

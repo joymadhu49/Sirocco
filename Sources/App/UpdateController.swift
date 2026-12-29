@@ -47,7 +47,7 @@ final class UpdateController: NSObject, ObservableObject {
     func checkForUpdates() {
         // A menu bar app is never frontmost on its own, and Sparkle's window would open behind
         // whatever the user was working in.
-        PanelController.shared.hide()
+        PopoverController.shared.hide()
         NSApp.activate(ignoringOtherApps: true)
         controller.checkForUpdates(nil)
     }

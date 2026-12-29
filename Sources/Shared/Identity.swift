@@ -30,4 +30,6 @@ protocol SiroccoHelperProtocol {
     func fetchStatus(withReply reply: @escaping (Data?) -> Void)
     /// JSON encoded `FanConfig`. Replies false if it could not be decoded.
     func applyConfig(_ config: Data, withReply reply: @escaping (Bool) -> Void)
+    /// Hands the fans back and exits; launchd starts the helper again.
+    func restart(withReply reply: @escaping (Bool) -> Void)
 }

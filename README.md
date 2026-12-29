@@ -17,16 +17,21 @@
 A MacBook keeps its fans near minimum until the chip is hot, so under steady work the case soaks up the heat and gets uncomfortable to touch. Sirocco spins the fans up earlier, on a curve you set, while you're plugged in and using the Mac. The rest of the time macOS runs the fans as it always does.
 
 <p align="center">
-  <img src="docs/panel.png" width="330" alt="The Sirocco panel" />
+  <img src="docs/popover.png" width="352" alt="The Sirocco popover in the menu bar" />
+</p>
+
+<p align="center">
+  <img src="docs/window.png" width="720" alt="The Sirocco window, on its Cooling page" />
 </p>
 
 ## Features
 
-- **Smart mode.** Fans follow your curve as the chip warms up, but only on power and while you're at the Mac.
-- **Your limits.** Minimum and maximum speed, where the ramp starts and ends, and how long counts as away.
-- **Presets.** Quiet, Balanced and Cool, scaled to your Mac's fan range.
-- **Max and Off.** Pin the fans at your maximum, or hand them back to macOS.
-- **Menu bar.** A fan icon that spins with the real fans, with optional temperature and speed.
+- **Five levels.** Off, Quiet, Balanced, Cool and Max. Pick one from the menu bar and forget about it.
+- **Curves you can grab.** Quiet, Balanced and Cool each have a curve. Drag its two points to reshape it, and watch your Mac move along it live.
+- **Only when it helps.** By default Sirocco cools while you're plugged in and at the Mac. The rest of the time macOS runs the fans.
+- **What makes it hot.** Temperature, processor and power over the last ten minutes, and the apps behind them.
+- **Menu bar.** A fan icon that spins with the real fans, with optional temperature and speed. Right click it to switch levels.
+- **Light on your Mac.** Well under 1% of the processor while its window is closed.
 - **Automatic updates**, signed and verified.
 
 ## Install
@@ -46,20 +51,22 @@ Changing fan speeds needs root, so Sirocco is two parts: the app, which runs as 
 The helper is built to fail safe:
 
 - Settings are clamped to the range your fans report.
-- Above 95°C the fans go to full speed whatever your settings say.
-- When it stops, for any reason, it hands the fans back to macOS first.
+- Above 95°C the fans it holds go to full speed whatever your settings say.
+- If the temperature sensors stop answering, macOS gets the fans back.
+- It hands the fans back when it stops and before the Mac sleeps. If it crashes, launchd starts it again and it first frees whatever was still held.
 
 Sirocco collects nothing. Its only network request is the update check.
 
 ## Uninstall
 
-In Sirocco, open **Helper**, then **Troubleshooting**, and click **Remove**. Then drag Sirocco to the Trash.
+In Sirocco, open **General** and click **Remove** under Helper. Then drag Sirocco to the Trash.
 
 ## Build from source
 
 ```sh
 brew install xcodegen create-dmg
 bash Scripts/build.sh --install
+bash Scripts/test.sh
 ```
 
 Fan control only works in a build signed with a Developer ID. A fork sets its team ID in `Sources/Shared/Identity.swift` and its bundle identifiers in `project.yml`.

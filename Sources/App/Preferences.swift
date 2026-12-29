@@ -37,6 +37,8 @@ final class Preferences: ObservableObject {
         return "\(Int(value.rounded()))°" + (unit ? (fahrenheit ? "F" : "C") : "")
     }
 
+    static func plainRPM(_ value: Double) -> String { Int(value.rounded()).formatted() }
+
     static func rpm(_ value: Double) -> String { "\(Int(value.rounded()).formatted()) rpm" }
 
     /// "3.5k" style, for the narrow menu bar.

@@ -28,21 +28,49 @@ enum Sensors {
         return client
     }()
 
-    /// Hottest CPU/GPU die, in °C. Nil when no die sensor answers.
-    static func chipTemperature() -> Double? {
-        guard let services = IOHIDEventSystemClientCopyServices(client)?.takeRetainedValue() as? [AnyObject] else {
-            return nil
+    /// The die sensors, found once: listing every sensor and asking its name is most of the cost
+    /// of a reading. Looked up again when they stop answering.
+    private static var dieSensors: [AnyObject] = []
+
+    private static func findDieSensors() -> [AnyObject] {
+        let services = IOHIDEventSystemClientCopyServices(client)?.takeRetainedValue() as? [AnyObject] ?? []
+        return services.filter {
+            let name = IOHIDServiceClientCopyProperty($0, "Product" as CFString)?.takeRetainedValue() as? String
+            return name?.hasPrefix("PMU tdie") ?? false
         }
+    }
+
+    /// Hottest CPU/GPU die, in °C. Nil when no die sensor answers. Call from one thread only.
+    static func chipTemperature() -> Double? {
+        if let value = hottestDie() { return value }
+        dieSensors = findDieSensors()
+        return hottestDie()
+    }
+
+    private static func hottestDie() -> Double? {
         var hottest: Double?
-        for service in services {
-            guard let name = IOHIDServiceClientCopyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String,
-                  name.hasPrefix("PMU tdie"),
-                  let event = IOHIDServiceClientCopyEvent(service, temperatureEvent, 0, 0)?.takeRetainedValue()
+        for sensor in dieSensors {
+            guard let event = IOHIDServiceClientCopyEvent(sensor, temperatureEvent, 0, 0)?.takeRetainedValue()
             else { continue }
             let value = IOHIDEventGetFloatValue(event, Int32(temperatureEvent << 16))
             if value > 0, value < 130 { hottest = max(hottest ?? value, value) }
         }
         return hottest
+    }
+
+    /// Every temperature sensor by name, the hottest where several share one. Slower than
+    /// `chipTemperature`, so only for a view that shows them.
+    static func allTemperatures() -> [String: Double] {
+        let services = IOHIDEventSystemClientCopyServices(client)?.takeRetainedValue() as? [AnyObject] ?? []
+        var result: [String: Double] = [:]
+        for service in services {
+            guard let name = IOHIDServiceClientCopyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String,
+                  let event = IOHIDServiceClientCopyEvent(service, temperatureEvent, 0, 0)?.takeRetainedValue()
+            else { continue }
+            let value = IOHIDEventGetFloatValue(event, Int32(temperatureEvent << 16))
+            if value > 0, value < 130 { result[name] = max(result[name] ?? value, value) }
+        }
+        return result
     }
 
     static func onACPower() -> Bool {

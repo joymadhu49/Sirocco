@@ -6,7 +6,7 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: 1.0.1
+    MARKETING_VERSION: 2.0.0
     CURRENT_PROJECT_VERSION: 1
     SWIFT_VERSION: "5.9"
     DEVELOPMENT_TEAM: CJZMYQN8V6
@@ -84,3 +84,28 @@ targets:
         SUEnableAutomaticChecks: true
         SUScheduledCheckInterval: 86400
         SUEnableSystemProfiling: false
+  # The fan control logic and the helper supervision, without root or real fans. The sources
+  # are compiled in, so the tests need no host app and no signature.
+  SiroccoTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests
+      - Sources/Shared
+      - Sources/Helper/FanController.swift
+      - Sources/App/HelperWatch.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+schemes:
+  Sirocco:
+    build:
+      targets:
+        Sirocco: all
+  SiroccoTests:
+    build:
+      targets:
+        SiroccoTests: [test]
+    test:
+      targets: [SiroccoTests]

@@ -1,4 +1,4 @@
-// Renders the app icon: the menu bar fan on a dark squircle with a cool glow behind it.
+// Renders the app icon: the menu bar fan in white on the app's teal and blue.
 // Run from the project root through Scripts/make-icon.sh.
 import AppKit
 
@@ -8,24 +8,19 @@ func drawIcon(size: CGFloat) -> NSImage {
     let s = size / 1024
     let bounds = NSRect(x: 0, y: 0, width: size, height: size)
     let squircle = NSBezierPath(roundedRect: bounds.insetBy(dx: 100 * s, dy: 100 * s), xRadius: 185 * s, yRadius: 185 * s)
-    NSGradient(starting: NSColor(calibratedRed: 0.11, green: 0.115, blue: 0.135, alpha: 1),
-               ending: NSColor(calibratedRed: 0.035, green: 0.037, blue: 0.05, alpha: 1))!.draw(in: squircle, angle: -90)
-
-    NSGraphicsContext.current?.saveGraphicsState()
-    squircle.setClip()
-    let center = NSPoint(x: size / 2, y: size / 2)
-    NSGradient(colors: [NSColor(calibratedRed: 0.35, green: 0.62, blue: 1.0, alpha: 0.32),
-                        NSColor(calibratedRed: 0.35, green: 0.62, blue: 1.0, alpha: 0)])!
-        .draw(fromCenter: center, radius: 0, toCenter: center, radius: 380 * s, options: [])
-    NSGraphicsContext.current?.restoreGraphicsState()
+    // The app's colours, teal to blue, lit from above.
+    NSGradient(colors: [NSColor(srgbRed: 0.42, green: 0.90, blue: 0.86, alpha: 1),
+                        NSColor(srgbRed: 0.08, green: 0.66, blue: 0.80, alpha: 1),
+                        NSColor(srgbRed: 0.07, green: 0.36, blue: 0.86, alpha: 1)],
+               atLocations: [0, 0.45, 1], colorSpace: .sRGB)!.draw(in: squircle, angle: -70)
 
     let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 104 * s, dy: 104 * s), xRadius: 181 * s, yRadius: 181 * s)
     edge.lineWidth = 6 * s
-    NSColor.white.withAlphaComponent(0.10).setStroke()
+    NSColor.white.withAlphaComponent(0.28).setStroke()
     edge.stroke()
 
     let config = NSImage.SymbolConfiguration(pointSize: 430 * s, weight: .medium)
-        .applying(.init(paletteColors: [NSColor(calibratedRed: 0.95, green: 0.96, blue: 0.98, alpha: 1)]))
+        .applying(.init(paletteColors: [.white]))
     if let fan = NSImage(systemSymbolName: "fan.fill", accessibilityDescription: nil)?.withSymbolConfiguration(config) {
         fan.draw(in: NSRect(x: (size - fan.size.width) / 2, y: (size - fan.size.height) / 2,
                             width: fan.size.width, height: fan.size.height))
